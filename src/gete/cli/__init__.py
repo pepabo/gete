@@ -157,7 +157,9 @@ def register(names: tuple[str, ...], notice: Path, reset: tuple[str, ...]) -> No
     """Create or update authorizations and bring registrations in line.
 
     Exits 0 when steps are left for a person (they are written to the notice
-    file) and 1 only when an agent could not be processed at all.
+    file) and 1 only when an agent could not be processed at all, when
+    declared access could not be put in place, or when an agent.yaml did not
+    load.
     """
     from gete.gcp import GcpClient
 
@@ -174,8 +176,19 @@ def register(names: tuple[str, ...], notice: Path, reset: tuple[str, ...]) -> No
         click.echo(line)
     if summary.needs_human:
         click.echo(f"steps for a person were written to {notice}")
+    if summary.problems:
+        click.echo(
+            f"{len(summary.problems)} problem(s) left agents out; "
+            "gete validate lists them",
+            err=True,
+        )
     if summary.failed:
-        click.echo(f"{len(summary.failed)} agent(s) could not be registered", err=True)
+        click.echo(
+            f"{len(summary.failed)} agent(s) could not be registered or given "
+            "their declared access",
+            err=True,
+        )
+    if summary.problems or summary.failed:
         sys.exit(1)
 
 
@@ -186,7 +199,8 @@ def access(names: tuple[str, ...]) -> None:
 
     Reads only. Run it before an agent first declares access: register then
     makes the users exactly the declared ones, and users granted in the
-    console but not written down lose the agent.
+    console but missing from agent.yaml lose access. Exits 1 when an agent
+    could not be read or an agent.yaml did not load.
     """
     from gete.gcp import GcpClient
     from gete.register import read_project_access
@@ -194,12 +208,19 @@ def access(names: tuple[str, ...]) -> None:
     try:
         project = load_project(find_project_file(Path.cwd()))
         gcp = GcpClient(quota_project=str(project.data["project"]))
-        lines = read_project_access(project, gcp, list(names) or None)
+        reading = read_project_access(project, gcp, list(names) or None)
     except GeteError as error:
         click.echo(str(error), err=True)
         sys.exit(1)
-    for line in lines:
+    for line in reading.lines:
         click.echo(line)
+    # On stderr: stdout is the block to paste, often redirected to a file.
+    for problem in reading.problems:
+        click.echo(str(problem), err=True)
+    if reading.unread:
+        click.echo(f"{len(reading.unread)} agent(s) could not be read", err=True)
+    if reading.problems or reading.unread:
+        sys.exit(1)
 
 
 @main.command()

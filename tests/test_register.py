@@ -1438,28 +1438,138 @@ def test_access_is_set_after_the_registration_is_updated(
     summary = register_project(
         project_with(project, FINANCE_FOR_TEAM), gcp, tmp_path / "n.md"
     )
-    assert [url for url, _, _ in gcp.writes("PATCH")][
-        -1
-    ] == f"{DISCOVERY}/{REGISTRATION}"
-    assert policy_writes(gcp)[-1][0] == f"{POLICY_URL}:setIamPolicy"
+    order = [
+        (method, url)
+        for method, url, _, _ in gcp.calls
+        if (method, url)
+        in {
+            ("PATCH", f"{DISCOVERY}/{REGISTRATION}"),
+            ("POST", f"{POLICY_URL}:setIamPolicy"),
+        }
+    ]
+    assert order == [
+        ("PATCH", f"{DISCOVERY}/{REGISTRATION}"),
+        ("POST", f"{POLICY_URL}:setIamPolicy"),
+    ]
     assert summary.failed == []
 
 
 @pytest.mark.parametrize(
-    ("status", "hint"),
+    "refusal",
     [
-        (403, "discoveryengine.agents.getIamPolicy, setIamPolicy and manage"),
-        (409, "run again"),
+        GcpError(400, "authorization finance-freee is used by another agent"),
+        GcpError(403, "Gemini Enterprise license is not available"),
+    ],
+)
+def test_access_is_set_while_the_registration_waits_on_a_person(
+    project: ProjectBuilder, gcp: FakeGcp, tmp_path: Path, refusal: GcpError
+) -> None:
+    """Users dropped from access.users must not keep the agent until a person
+    has dealt with its authorizations."""
+    gcp.route("GET", AGENTS_URL, {"agents": [registered_agent(authorizationConfig={})]})
+    gcp.route("PATCH", f"{DISCOVERY}/{REGISTRATION}", refusal)
+    gcp.route("GET", f"{POLICY_URL}:getIamPolicy", {"etag": "e", "bindings": [OWNER]})
+    gcp.route("POST", f"{POLICY_URL}:setIamPolicy", {})
+    summary = register_project(
+        project_with(project, FINANCE_FOR_TEAM), gcp, tmp_path / "n.md"
+    )
+    assert summary.needs_human == ["finance"]
+    assert summary.failed == []
+    assert len(policy_writes(gcp)) == 1
+    assert "finance: access set to group:team@example.com" in summary.messages
+
+
+def test_access_is_not_written_to_duplicate_registrations(
+    project: ProjectBuilder, gcp: FakeGcp, tmp_path: Path
+) -> None:
+    """Written to neither, the declared users are not in effect, so the run fails."""
+    gcp.route(
+        "GET",
+        AGENTS_URL,
+        {"agents": [registered_agent(), registered_agent(name=f"{REGISTRATION}0")]},
+    )
+    summary = register_project(
+        project_with(project, FINANCE_FOR_TEAM), gcp, tmp_path / "n.md"
+    )
+    assert not any("IamPolicy" in url for _, url, _, _ in gcp.calls)
+    assert summary.needs_human == ["finance"]
+    assert summary.failed == ["finance"]
+    assert any("finance: cannot set access: 2" in line for line in summary.messages)
+
+
+def test_duplicate_registrations_without_access_do_not_fail(
+    project: ProjectBuilder, gcp: FakeGcp, tmp_path: Path
+) -> None:
+    gcp.route(
+        "GET",
+        AGENTS_URL,
+        {"agents": [registered_agent(), registered_agent(name=f"{REGISTRATION}0")]},
+    )
+    summary = register_project(project_with(project, FINANCE), gcp, tmp_path / "n.md")
+    assert summary.needs_human == ["finance"]
+    assert summary.failed == []
+
+
+def test_a_refused_policy_read_fails_the_agent_and_writes_nothing(
+    project: ProjectBuilder, gcp: FakeGcp, tmp_path: Path
+) -> None:
+    gcp.route("GET", AGENTS_URL, {"agents": [registered_agent()]})
+    gcp.route(
+        "GET",
+        f"{POLICY_URL}:getIamPolicy",
+        lambda body: GcpError(403, "permission denied"),
+    )
+    summary = register_project(
+        project_with(project, FINANCE_FOR_TEAM), gcp, tmp_path / "n.md"
+    )
+    assert policy_writes(gcp) == []
+    assert summary.failed == ["finance"]
+    assert any(
+        "discoveryengine.agents.getIamPolicy" in line for line in summary.messages
+    )
+
+
+@pytest.mark.parametrize("policy", [{"bindings": [OWNER]}, {}])
+def test_a_policy_without_an_etag_is_not_written(
+    project: ProjectBuilder, gcp: FakeGcp, tmp_path: Path, policy: dict[str, Any]
+) -> None:
+    """Without the etag the write would overwrite whatever changed meanwhile."""
+    gcp.route("GET", AGENTS_URL, {"agents": [registered_agent()]})
+    gcp.route("GET", f"{POLICY_URL}:getIamPolicy", policy)
+    gcp.route("POST", f"{POLICY_URL}:setIamPolicy", {})
+    summary = register_project(
+        project_with(project, FINANCE_FOR_TEAM), gcp, tmp_path / "n.md"
+    )
+    assert policy_writes(gcp) == []
+    assert summary.failed == ["finance"]
+    assert any("without an etag" in line for line in summary.messages)
+
+
+@pytest.mark.parametrize(
+    ("status", "message", "hint"),
+    [
+        (
+            403,
+            "refused",
+            "discoveryengine.agents.getIamPolicy, setIamPolicy and manage",
+        ),
+        (409, "refused", "run again"),
+        (400, "There were concurrent policy changes; the ETag is stale", "run again"),
     ],
 )
 def test_a_refused_access_write_fails_the_agent_but_not_its_registration(
-    project: ProjectBuilder, gcp: FakeGcp, tmp_path: Path, status: int, hint: str
+    project: ProjectBuilder,
+    gcp: FakeGcp,
+    tmp_path: Path,
+    status: int,
+    message: str,
+    hint: str,
 ) -> None:
     """Declared users that are not the ones in effect must not pass CD."""
     gcp.route("GET", AGENTS_URL, {"agents": [registered_agent()]})
     gcp.route("GET", f"{POLICY_URL}:getIamPolicy", {"etag": "e", "bindings": [OWNER]})
     gcp.route(
-        "POST", f"{POLICY_URL}:setIamPolicy", lambda body: GcpError(status, "refused")
+        "POST", f"{POLICY_URL}:setIamPolicy", lambda body: GcpError(status, message)
     )
     summary = register_project(
         project_with(project, FINANCE_FOR_TEAM), gcp, tmp_path / "n.md"
@@ -1558,8 +1668,9 @@ def test_access_dump_prints_a_block_to_paste_and_reads_only(
             ]
         },
     )
-    lines = read_project_access(project_with(project, FINANCE), gcp)
-    assert lines == [
+    reading = read_project_access(project_with(project, FINANCE), gcp)
+    assert reading.unread == []
+    assert reading.lines == [
         "# finance: registration 7, sharing RESTRICTED",
         "#   left as is: roles/discoveryengine.agentOwner: user:owner@example.com",
         "#   agent.yaml declares no access",
@@ -1580,8 +1691,125 @@ def test_access_dump_compares_with_the_declaration(
         f"{POLICY_URL}:getIamPolicy",
         {"bindings": [user_binding("group:team@example.com")]},
     )
-    lines = read_project_access(project_with(project, FINANCE_FOR_TEAM), gcp)
+    lines = read_project_access(project_with(project, FINANCE_FOR_TEAM), gcp).lines
     assert "#   agent.yaml declares these users" in lines
+    assert "#   agent.yaml declares other users; register replaces these" not in lines
+
+
+def test_access_dump_says_when_the_declaration_differs(
+    project: ProjectBuilder, gcp: FakeGcp
+) -> None:
+    gcp.route("GET", AGENTS_URL, {"agents": [registered_agent()]})
+    gcp.route(
+        "GET",
+        f"{POLICY_URL}:getIamPolicy",
+        {"bindings": [user_binding("group:other@example.com")]},
+    )
+    lines = read_project_access(project_with(project, FINANCE_FOR_TEAM), gcp).lines
+    assert "#   agent.yaml declares other users; register replaces these" in lines
+    assert "#   agent.yaml declares these users" not in lines
+
+
+def test_access_dump_without_a_binding_says_register_adds_the_declared_users(
+    project: ProjectBuilder, gcp: FakeGcp
+) -> None:
+    gcp.route("GET", AGENTS_URL, {"agents": [registered_agent()]})
+    gcp.route("GET", f"{POLICY_URL}:getIamPolicy", {"bindings": [OWNER]})
+    lines = read_project_access(project_with(project, FINANCE_FOR_TEAM), gcp).lines
+    assert lines[-1] == "#   no agentUser binding; register adds the declared users"
+    assert not any("declares other users" in line for line in lines)
+
+
+def test_access_dump_leaves_a_conditional_binding_out_of_the_block(
+    project: ProjectBuilder, gcp: FakeGcp
+) -> None:
+    gcp.route("GET", AGENTS_URL, {"agents": [registered_agent()]})
+    gcp.route(
+        "GET",
+        f"{POLICY_URL}:getIamPolicy",
+        {
+            "bindings": [
+                user_binding("group:a@example.com"),
+                {
+                    **user_binding("user:temp@example.com"),
+                    "condition": {"expression": "true"},
+                },
+            ]
+        },
+    )
+    lines = read_project_access(project_with(project, FINANCE), gcp).lines
+    assert (
+        "#   left as is: roles/discoveryengine.agentUser (conditional): "
+        "user:temp@example.com"
+    ) in lines
+    assert "    - user:temp@example.com" not in lines
+    assert "    - group:a@example.com" in lines
+
+
+def test_access_dump_comments_out_what_access_users_cannot_name(
+    project: ProjectBuilder, gcp: FakeGcp
+) -> None:
+    """Pasted, a deleted user or allUsers would fail the agent's schema."""
+    gcp.route("GET", AGENTS_URL, {"agents": [registered_agent()]})
+    gcp.route(
+        "GET",
+        f"{POLICY_URL}:getIamPolicy",
+        {
+            "bindings": [
+                user_binding(
+                    "group:a@example.com",
+                    "deleted:user:gone@example.com?uid=123",
+                    "allUsers",
+                )
+            ]
+        },
+    )
+    lines = read_project_access(project_with(project, FINANCE), gcp).lines
+    assert lines[-5:] == [
+        "#   not declarable: allUsers",
+        "#   not declarable: deleted:user:gone@example.com?uid=123",
+        "access:",
+        "  users:",
+        "    - group:a@example.com",
+    ]
+
+
+def test_access_dump_reads_only_the_named_agents(
+    project: ProjectBuilder, gcp: FakeGcp
+) -> None:
+    gcp.route("GET", AGENTS_URL, {"agents": [registered_agent()]})
+    gcp.route("GET", f"{POLICY_URL}:getIamPolicy", {"bindings": []})
+    unlisted = {**FINANCE, "name": "notes", "registration": {}}
+    lines = read_project_access(
+        project_with(project, FINANCE, unlisted), gcp, ["finance"]
+    ).lines
+    assert lines[0].startswith("# finance: registration 7")
+    assert not any("notes" in line for line in lines)
+
+
+def test_access_dump_of_an_unregistered_agent(
+    project: ProjectBuilder, gcp: FakeGcp
+) -> None:
+    reading = read_project_access(project_with(project, FINANCE), gcp)
+    assert reading.lines == ["# finance: not registered yet"]
+    assert reading.unread == []
+
+
+def test_access_dump_cannot_pick_between_duplicate_registrations(
+    project: ProjectBuilder, gcp: FakeGcp
+) -> None:
+    gcp.route(
+        "GET",
+        AGENTS_URL,
+        {"agents": [registered_agent(), registered_agent(name=f"{REGISTRATION}0")]},
+    )
+    reading = read_project_access(project_with(project, FINANCE), gcp)
+    assert reading.lines == [
+        "# finance: 2 registrations point at the reasoning engine; "
+        "cannot tell which one to read"
+    ]
+    assert reading.unread == ["finance"]
+    assert not any("IamPolicy" in url for _, url, _, _ in gcp.calls)
 
 
 def test_access_dump_goes_on_past_an_agent_it_cannot_read(
@@ -1594,6 +1822,7 @@ def test_access_dump_goes_on_past_an_agent_it_cannot_read(
         lambda body: GcpError(403, "permission denied"),
     )
     unlisted = {**FINANCE, "name": "notes", "registration": {}}
-    lines = read_project_access(project_with(project, FINANCE, unlisted), gcp)
-    assert any(line.startswith("# finance: cannot read:") for line in lines)
-    assert "# notes: not listed in any engine" in lines
+    reading = read_project_access(project_with(project, FINANCE, unlisted), gcp)
+    assert any(line.startswith("# finance: cannot read:") for line in reading.lines)
+    assert "# notes: not listed in any engine" in reading.lines
+    assert reading.unread == ["finance"]

@@ -842,12 +842,17 @@ def test_access_names_principals_as_the_policy_writes_them(users: list[str]) -> 
         {"users": ["team@example.com"]},
         {"users": ["group:team@example.com", "group:team@example.com"]},
         {"users": ["group: team@example.com"]},
+        {"users": ["group:Team@example.com"]},
+        {"users": ["user:someone@Example.com"]},
         {"groups": ["group:team@example.com"]},
         {},
     ],
 )
 def test_access_needs_prefixed_unique_principals(access: dict[str, Any]) -> None:
-    """A bare address would be written to the policy as given and refused there,
-    and an empty list leaves an agent nobody may use."""
+    """An agent.yaml with any of these does not load, and register fails the run
+    on it. A bare address is not how the policy names a principal; one with
+    capitals never matches the lowercase one the policy returns, so it would be
+    written on every run and slip past the owner check; an empty list leaves an
+    agent nobody may use."""
     with pytest.raises(DeclarationError, match="access"):
         validate_document("agent", {**AGENT, "access": access}, source="agent.yaml")

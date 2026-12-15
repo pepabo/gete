@@ -18,7 +18,7 @@ If the project is not yours to own, these are the permissions each step wants:
 | Who | Roles |
 |---|---|
 | whoever runs `terraform apply` | `roles/aiplatform.user`, `roles/iam.serviceAccountAdmin`, `roles/resourcemanager.projectIamAdmin`, plus `roles/secretmanager.admin` once an agent declares secrets |
-| whoever runs `gete register` | `roles/aiplatform.viewer`, `roles/discoveryengine.admin`, `resourcemanager.projects.get` (e.g. `roles/browser`) unless `gemini_enterprise.project_number` is declared, plus `roles/secretmanager.secretAccessor` on the OAuth secrets of the connections in use |
+| whoever runs `gete register` | `roles/aiplatform.viewer`, `roles/discoveryengine.admin` (whose `discoveryengine.agents.getIamPolicy` and `setIamPolicy` also write the users of an agent that declares `access`), `resourcemanager.projects.get` (e.g. `roles/browser`) unless `gemini_enterprise.project_number` is declared, plus `roles/secretmanager.secretAccessor` on the OAuth secrets of the connections in use |
 | the agent's own service account | granted by the module: `roles/aiplatform.user`, and read access to exactly the secrets the declaration names |
 
 ## 1. Install gete

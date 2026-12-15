@@ -163,13 +163,13 @@
       ],
       "properties": {
         "users": {
-          "description": "IAM principals, such as group:team@example.com or user:someone@example.com. Written as the policy writes them, so a prefix is required.",
+          "description": "IAM principals, such as group:team@example.com or user:someone@example.com. Each needs its IAM prefix, as it appears in the policy. After user:, group:, serviceAccount: or domain:, write the address in lowercase, as the policy returns it.",
           "type": "array",
           "minItems": 1,
           "uniqueItems": true,
           "items": {
             "type": "string",
-            "pattern": "^((user|group|serviceAccount|domain):[^\\s:]+|principal(Set)?://\\S+)$"
+            "pattern": "^((user|group|serviceAccount|domain):[^\\s:A-Z]+|principal(Set)?://\\S+)$"
           }
         }
       }

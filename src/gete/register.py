@@ -12,17 +12,20 @@ steps for a person instead and carries on with the next agent.
 
 import base64
 import json
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from functools import cache
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
 
 from gete.connection import Connection, Registry, authorization_id
 from gete.connection.registry import OAuth, missing_base_url
-from gete.declaration import Agent, Project
+from gete.declaration import Agent, Problem, Project
 from gete.errors import DeclarationError, GeteError
 from gete.gcp import GcpApi, GcpError
+from gete.schema import load_schema
 from gete.templates import template_text
 
 DISCOVERY = "https://discoveryengine.googleapis.com/v1alpha"
@@ -201,7 +204,7 @@ def policy_with_users(
     # one read; two plain bindings for the role become one.
     at = plain[0] if plain else len(bindings)
     kept = [b for index, b in enumerate(bindings) if index not in plain]
-    kept.insert(min(at, len(kept)), replacement)
+    kept.insert(at, replacement)
     updated = dict(policy)
     updated["bindings"] = kept
     return updated
@@ -274,10 +277,20 @@ class Summary:
     needs_human: list[str] = field(default_factory=list)
     skipped: list[str] = field(default_factory=list)
     failed: list[str] = field(default_factory=list)
+    problems: list[Problem] = field(default_factory=list)
     messages: list[str] = field(default_factory=list)
 
     def say(self, text: str) -> None:
         self.messages.append(text)
+
+
+@dataclass
+class AccessReading:
+    """What gete access prints, and what kept it from reading everything."""
+
+    lines: list[str] = field(default_factory=list)
+    unread: list[str] = field(default_factory=list)
+    problems: list[Problem] = field(default_factory=list)
 
 
 class Registrar:
@@ -296,14 +309,13 @@ class Registrar:
 
     def run(self, names: list[str] | None = None, reset: Sequence[str] = ()) -> Summary:
         summary = Summary()
-        if names:
-            declared = {agent.name for agent in self._project.agents}
-            unknown = sorted(set(names) - declared)
-            if unknown:
-                raise DeclarationError(
-                    f"no agent named {', '.join(unknown)}; "
-                    f"declared: {', '.join(sorted(declared))}"
-                )
+        check_names(self._project, names)
+        # An agent.yaml that does not pass its schema is not an agent here,
+        # so it is neither registered nor given its access; said and counted
+        # so the run does not pass as if it had nothing to do.
+        for problem in self._project.problems:
+            summary.say(str(problem))
+            summary.problems.append(problem)
         owners = self._reset_owners(reset, names)
         for agent in self._project.agents:
             if names and agent.name not in names:
@@ -473,15 +485,24 @@ class Registrar:
                 registered,
             )
             summary.needs_human.append(agent.name)
-            self._access_waits(agent, summary)
+            if agent.access_users is not None:
+                # Not written to either of them: the declared users would then
+                # be in effect on one and not the other, and CD would pass
+                # while a person picks which one stays.
+                summary.say(
+                    f"{agent.name}: cannot set access: {len(registered)} "
+                    "registrations point at the engine; delete all but one"
+                )
+                summary.failed.append(agent.name)
             return
         found = registered[0]
-        if self._bind(
+        self._bind(
             agent, engine, reasoning_engine, found, authorizations, reset, summary
-        ):
-            self._grant(agent, found, summary)
-        else:
-            self._access_waits(agent, summary)
+        )
+        # Not held back while the binding waits on a person: the policy is
+        # independent of the authorizations, and holding it back would leave
+        # users dropped from access.users using the agent until then.
+        self._grant(agent, found, summary)
 
     def _reasoning_engine(self, agent: Agent) -> str:
         engines_url = (
@@ -510,11 +531,9 @@ class Registrar:
         authorizations: list[str],
         reset: Sequence[str],
         summary: Summary,
-    ) -> bool:
-        """Bring the registration's authorizations in line.
-
-        False when a person has to act first; the steps are in the notice.
-        """
+    ) -> None:
+        """Bring the registration's authorizations in line, or write the
+        steps for a person into the notice when one has to act first."""
         if not reset and registration_matches(found, authorizations):
             # A reset skips the comparison: the list is read right after
             # the unlink, and one that still answers with the binding just
@@ -522,7 +541,7 @@ class Registrar:
             # authorization. Binding again costs one call and is idempotent.
             summary.say(f"{agent.name}: registration is current")
             summary.registered.append(agent.name)
-            return True
+            return
         try:
             self._gcp.patch(
                 f"{DISCOVERY}/{found['name']}",
@@ -536,7 +555,7 @@ class Registrar:
                     agent, engine, reasoning_engine, authorizations, "in_use"
                 )
                 summary.needs_human.append(agent.name)
-                return False
+                return
             if needs_license(error.message):
                 summary.say(
                     f"{agent.name}: updating needs a license too; writing the steps"
@@ -545,19 +564,19 @@ class Registrar:
                     agent, engine, reasoning_engine, authorizations, "stale"
                 )
                 summary.needs_human.append(agent.name)
-                return False
+                return
             raise
         summary.say(f"{agent.name}: registration updated")
         summary.registered.append(agent.name)
-        return True
 
     def _access_waits(self, agent: Agent, summary: Summary) -> None:
         """Say that access.users is not in effect yet, so nobody reads the
-        run as having restricted the agent."""
+        run as having restricted the agent. Nobody can use an agent that is
+        not registered, so it waits without failing the run."""
         if agent.access_users is not None:
             summary.say(
-                f"{agent.name}: access not set; it is set once the registration "
-                "is in line"
+                f"{agent.name}: access not set yet; register sets it once the "
+                "agent is registered"
             )
 
     def _grant(self, agent: Agent, found: Mapping[str, Any], summary: Summary) -> None:
@@ -599,6 +618,14 @@ class Registrar:
             if updated is None:
                 summary.say(f"{agent.name}: access is current")
                 return
+            if not policy.get("etag"):
+                summary.say(
+                    f"{agent.name}: cannot set access: the policy came back "
+                    "without an etag, and a write without one would overwrite "
+                    "changes made in the console meanwhile"
+                )
+                summary.failed.append(agent.name)
+                return
             self._gcp.post(f"{resource}:setIamPolicy", {"policy": updated})
         except GcpError as error:
             summary.say(
@@ -630,7 +657,7 @@ class Registrar:
             )
         return None
 
-    def read_access(self, names: list[str] | None = None) -> list[str]:
+    def read_access(self, names: list[str] | None = None) -> AccessReading:
         """Each registered agent's policy, written as an access block.
 
         Reads only. Meant for before an agent first declares access: the
@@ -638,7 +665,8 @@ class Registrar:
         after the declaration replaces them. One agent that cannot be read
         is said in a comment and does not stop the rest.
         """
-        lines: list[str] = []
+        reading = AccessReading(problems=list(self._project.problems))
+        lines = reading.lines
         for agent in self._project.agents:
             if names and agent.name not in names:
                 continue
@@ -651,11 +679,15 @@ class Registrar:
             try:
                 engine = self._project.engine_id(written)
                 registered = self._registrations(engine, self._reasoning_engine(agent))
-                if len(registered) != 1:
+                if not registered:
+                    lines.append(f"# {agent.name}: not registered yet")
+                    continue
+                if len(registered) > 1:
                     lines.append(
                         f"# {agent.name}: {len(registered)} registrations point "
-                        "at the reasoning engine; nothing to read"
+                        "at the reasoning engine; cannot tell which one to read"
                     )
+                    reading.unread.append(agent.name)
                     continue
                 found = registered[0]
                 policy = self._gcp.get(
@@ -664,9 +696,10 @@ class Registrar:
                 )
             except GeteError as error:
                 lines.append(f"# {agent.name}: cannot read: {error}")
+                reading.unread.append(agent.name)
                 continue
             lines.extend(access_lines(agent, found, policy or {}))
-        return lines
+        return reading
 
     def _reset_authorizations(
         self,
@@ -944,11 +977,11 @@ def _access_hint(error: GcpError) -> str:
     if error.status == 403:
         return (
             "; the caller needs discoveryengine.agents.getIamPolicy, "
-            "setIamPolicy and manage, which roles/discoveryengine.agentspaceAdmin "
+            "setIamPolicy and manage, which roles/discoveryengine.admin "
             "holds"
         )
     if error.status == 409 or "etag" in error.message.lower():
-        return "; the policy changed while it was read, so run again"
+        return "; the policy changed between the read and the write; run again"
     return ""
 
 
@@ -980,29 +1013,60 @@ def access_lines(
     declared = agent.access_users
     if declared is None:
         lines.append("#   agent.yaml declares no access")
+        if not users:
+            lines.append("#   no agentUser binding")
+    elif not users:
+        lines.append("#   no agentUser binding; register adds the declared users")
     elif set(declared) == users:
         lines.append("#   agent.yaml declares these users")
     else:
         lines.append("#   agent.yaml declares other users; register replaces these")
-    if users:
+    lines.extend(
+        f"#   not declarable: {user}" for user in sorted(users) if not declarable(user)
+    )
+    pasted = sorted(user for user in users if declarable(user))
+    if pasted:
         lines.append("access:")
         lines.append("  users:")
-        lines.extend(f"    - {user}" for user in sorted(users))
-    else:
-        lines.append("#   no agentUser binding")
+        lines.extend(f"    - {user}" for user in pasted)
     return lines
+
+
+@cache
+def _declarable_pattern() -> re.Pattern[str]:
+    users = load_schema("agent")["properties"]["access"]["properties"]["users"]
+    return re.compile(str(users["items"]["pattern"]))
+
+
+def declarable(principal: str) -> bool:
+    """Whether access.users accepts the principal as written: a deleted user
+    or allUsers can sit in a policy, and a block that pastes one would fail
+    the agent's schema."""
+    return _declarable_pattern().search(principal) is not None
 
 
 def read_project_access(
     project: Project, gcp: GcpApi, names: list[str] | None = None
-) -> list[str]:
+) -> AccessReading:
     """What gete access prints. Reads only."""
-    if names:
-        declared = {agent.name for agent in project.agents}
-        unknown = sorted(set(names) - declared)
-        if unknown:
-            raise DeclarationError(
-                f"no agent named {', '.join(unknown)}; "
-                f"declared: {', '.join(sorted(declared))}"
-            )
+    check_names(project, names)
     return Registrar(project, gcp, Path(NOTICE_FILE)).read_access(names)
+
+
+def check_names(project: Project, names: list[str] | None) -> None:
+    """Refuse names no loaded agent carries, saying which agents did not load,
+    since the name may be one of theirs."""
+    if not names:
+        return
+    declared = {agent.name for agent in project.agents}
+    unknown = sorted(set(names) - declared)
+    if not unknown:
+        return
+    message = (
+        f"no agent named {', '.join(unknown)}; declared: {', '.join(sorted(declared))}"
+    )
+    if project.problems:
+        message += "\nleft out for problems, so not found by name:" + "".join(
+            f"\n  {problem}" for problem in project.problems
+        )
+    raise DeclarationError(message)
