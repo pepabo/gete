@@ -94,3 +94,38 @@ def test_a_failure_inside_the_import_check_is_a_message_not_a_traceback(
     assert result.exit_code == 1
     assert "requirements.txt cannot be read" in result.output
     assert not isinstance(result.exception, DeclarationError)
+
+
+@pytest.mark.usefixtures("below_project")
+def test_access_prints_what_it_reads(
+    project: ProjectBuilder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: dict[str, Any] = {}
+
+    def fake_read(project: Any, gcp: Any, names: Any) -> list[str]:
+        seen["names"] = names
+        return [
+            "# finance: registration 7",
+            "access:",
+            "  users:",
+            "    - group:a@example.com",
+        ]
+
+    monkeypatch.setattr("gete.register.read_project_access", fake_read)
+    monkeypatch.setattr("gete.gcp.GcpClient", lambda quota_project: object())
+    project.write_agent("finance")
+    result = CliRunner().invoke(main, ["access", "finance"])
+    assert result.exit_code == 0, result.output
+    assert seen == {"names": ["finance"]}
+    assert "    - group:a@example.com" in result.output.splitlines()
+
+
+@pytest.mark.usefixtures("below_project")
+def test_access_refuses_a_name_no_agent_carries(
+    project: ProjectBuilder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("gete.gcp.GcpClient", lambda quota_project: object())
+    project.write_agent("finance")
+    result = CliRunner().invoke(main, ["access", "nobody"])
+    assert result.exit_code == 1
+    assert "no agent named nobody" in result.output

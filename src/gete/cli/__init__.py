@@ -180,6 +180,29 @@ def register(names: tuple[str, ...], notice: Path, reset: tuple[str, ...]) -> No
 
 
 @main.command()
+@click.argument("names", nargs=-1)
+def access(names: tuple[str, ...]) -> None:
+    """Print who may use each registered agent, as access blocks for agent.yaml.
+
+    Reads only. Run it before an agent first declares access: register then
+    makes the users exactly the declared ones, and users granted in the
+    console but not written down lose the agent.
+    """
+    from gete.gcp import GcpClient
+    from gete.register import read_project_access
+
+    try:
+        project = load_project(find_project_file(Path.cwd()))
+        gcp = GcpClient(quota_project=str(project.data["project"]))
+        lines = read_project_access(project, gcp, list(names) or None)
+    except GeteError as error:
+        click.echo(str(error), err=True)
+        sys.exit(1)
+    for line in lines:
+        click.echo(line)
+
+
+@main.command()
 @click.argument("name")
 def init(name: str) -> None:
     """Create agents/NAME from a template; create gete.yaml too if there is none.

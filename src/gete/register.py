@@ -164,6 +164,64 @@ def agent_body(
     return body
 
 
+AGENT_USER = "roles/discoveryengine.agentUser"
+AGENT_OWNER = "roles/discoveryengine.agentOwner"
+# Conditions arrived with policy version 3; asking for less would hand back a
+# policy that a write then strips them from.
+POLICY_VERSION = 3
+RESTRICTED = "RESTRICTED"
+
+
+def _plain_user_binding(binding: Mapping[str, Any]) -> bool:
+    return binding.get("role") == AGENT_USER and not binding.get("condition")
+
+
+def policy_with_users(
+    policy: Mapping[str, Any], users: Sequence[str]
+) -> dict[str, Any] | None:
+    """The policy with its agentUser binding naming exactly users, or None
+    when it already does.
+
+    Only the unconditional agentUser binding is rewritten; Gemini Enterprise
+    refuses a write that changes any other. The rest of the policy, etag and
+    version included, goes back as read, so a policy changed in the console
+    between the read and the write is refused rather than overwritten.
+    """
+    bindings = [dict(binding) for binding in policy.get("bindings") or []]
+    plain = [index for index, b in enumerate(bindings) if _plain_user_binding(b)]
+    current = {
+        str(member)
+        for index in plain
+        for member in bindings[index].get("members") or []
+    }
+    if current == set(users) and len(plain) == 1:
+        return None
+    replacement = {"role": AGENT_USER, "members": sorted(users)}
+    # In place of the first one found, so the written policy reads like the
+    # one read; two plain bindings for the role become one.
+    at = plain[0] if plain else len(bindings)
+    kept = [b for index, b in enumerate(bindings) if index not in plain]
+    kept.insert(min(at, len(kept)), replacement)
+    updated = dict(policy)
+    updated["bindings"] = kept
+    return updated
+
+
+def policy_owners(policy: Mapping[str, Any]) -> set[str]:
+    return {
+        str(member)
+        for binding in policy.get("bindings") or []
+        if binding.get("role") == AGENT_OWNER
+        for member in binding.get("members") or []
+    }
+
+
+def sharing_scope(registration: Mapping[str, Any]) -> str | None:
+    """sharingConfig.scope as the registration reports it, or None when absent."""
+    scope = (registration.get("sharingConfig") or {}).get("scope")
+    return str(scope) if scope else None
+
+
 def find_engine(engines: list[dict[str, Any]], agent_name: str) -> dict[str, Any]:
     """The reasoning engine labelled gete-agent=<name>. Exactly one, or an error."""
     matched = [
@@ -377,15 +435,7 @@ class Registrar:
                     "consent screen"
                 )
             seen.add(connection_id)
-        engines_url = (
-            f"https://{self._location}-aiplatform.googleapis.com/v1/projects/"
-            f"{self._gcp_project}/locations/{self._location}/reasoningEngines"
-        )
-        reasoning_engine = str(
-            find_engine(
-                self._gcp.list_all(engines_url, "reasoningEngines"), agent.name
-            )["name"]
-        )
+        reasoning_engine = self._reasoning_engine(agent)
         summary.say(
             f"{agent.name}: reasoning engine {reasoning_engine.rsplit('/', 1)[-1]}"
         )
@@ -403,13 +453,12 @@ class Registrar:
             )
             for connection_id in self._authorized(agent)
         ]
-        registered = find_by_reasoning_engine(
-            self._gcp.list_all(self._agents_url(engine), "agents"), reasoning_engine
-        )
+        registered = self._registrations(engine, reasoning_engine)
         if not registered:
             summary.say(f"{agent.name}: not registered yet; writing the steps")
             self._write_notice(agent, engine, reasoning_engine, authorizations, "new")
             summary.needs_human.append(agent.name)
+            self._access_waits(agent, summary)
             return
         if len(registered) > 1:
             summary.say(
@@ -424,8 +473,48 @@ class Registrar:
                 registered,
             )
             summary.needs_human.append(agent.name)
+            self._access_waits(agent, summary)
             return
         found = registered[0]
+        if self._bind(
+            agent, engine, reasoning_engine, found, authorizations, reset, summary
+        ):
+            self._grant(agent, found, summary)
+        else:
+            self._access_waits(agent, summary)
+
+    def _reasoning_engine(self, agent: Agent) -> str:
+        engines_url = (
+            f"https://{self._location}-aiplatform.googleapis.com/v1/projects/"
+            f"{self._gcp_project}/locations/{self._location}/reasoningEngines"
+        )
+        return str(
+            find_engine(
+                self._gcp.list_all(engines_url, "reasoningEngines"), agent.name
+            )["name"]
+        )
+
+    def _registrations(
+        self, engine: str, reasoning_engine: str
+    ) -> list[dict[str, Any]]:
+        return find_by_reasoning_engine(
+            self._gcp.list_all(self._agents_url(engine), "agents"), reasoning_engine
+        )
+
+    def _bind(
+        self,
+        agent: Agent,
+        engine: str,
+        reasoning_engine: str,
+        found: Mapping[str, Any],
+        authorizations: list[str],
+        reset: Sequence[str],
+        summary: Summary,
+    ) -> bool:
+        """Bring the registration's authorizations in line.
+
+        False when a person has to act first; the steps are in the notice.
+        """
         if not reset and registration_matches(found, authorizations):
             # A reset skips the comparison: the list is read right after
             # the unlink, and one that still answers with the binding just
@@ -433,7 +522,7 @@ class Registrar:
             # authorization. Binding again costs one call and is idempotent.
             summary.say(f"{agent.name}: registration is current")
             summary.registered.append(agent.name)
-            return
+            return True
         try:
             self._gcp.patch(
                 f"{DISCOVERY}/{found['name']}",
@@ -447,7 +536,7 @@ class Registrar:
                     agent, engine, reasoning_engine, authorizations, "in_use"
                 )
                 summary.needs_human.append(agent.name)
-                return
+                return False
             if needs_license(error.message):
                 summary.say(
                     f"{agent.name}: updating needs a license too; writing the steps"
@@ -456,10 +545,128 @@ class Registrar:
                     agent, engine, reasoning_engine, authorizations, "stale"
                 )
                 summary.needs_human.append(agent.name)
-                return
+                return False
             raise
         summary.say(f"{agent.name}: registration updated")
         summary.registered.append(agent.name)
+        return True
+
+    def _access_waits(self, agent: Agent, summary: Summary) -> None:
+        """Say that access.users is not in effect yet, so nobody reads the
+        run as having restricted the agent."""
+        if agent.access_users is not None:
+            summary.say(
+                f"{agent.name}: access not set; it is set once the registration "
+                "is in line"
+            )
+
+    def _grant(self, agent: Agent, found: Mapping[str, Any], summary: Summary) -> None:
+        """Make the registration's agentUser binding what access.users says.
+
+        Nothing is read or written for an agent that declares no access: its
+        users were chosen in the console, and a write here would drop them.
+        Whatever keeps the declared users from being the ones in effect fails
+        the agent, so CD does not pass with the agent open to others; the
+        registration itself stays counted as registered.
+        """
+        users = agent.access_users
+        if users is None:
+            return
+        refusal = self._access_refusal(found)
+        if refusal:
+            summary.say(f"{agent.name}: cannot set access: {refusal}")
+            summary.failed.append(agent.name)
+            return
+        resource = f"{DISCOVERY}/{found['name']}"
+        try:
+            policy = (
+                self._gcp.get(
+                    f"{resource}:getIamPolicy",
+                    params={"options.requestedPolicyVersion": POLICY_VERSION},
+                )
+                or {}
+            )
+            owners = sorted(set(users) & policy_owners(policy))
+            if owners:
+                summary.say(
+                    f"{agent.name}: cannot set access: {', '.join(owners)} owns "
+                    "the registration, and Gemini Enterprise refuses an owner "
+                    "listed as a user too; leave it out of access.users"
+                )
+                summary.failed.append(agent.name)
+                return
+            updated = policy_with_users(policy, users)
+            if updated is None:
+                summary.say(f"{agent.name}: access is current")
+                return
+            self._gcp.post(f"{resource}:setIamPolicy", {"policy": updated})
+        except GcpError as error:
+            summary.say(
+                f"{agent.name}: cannot set access: {error.message}"
+                + _access_hint(error)
+            )
+            summary.failed.append(agent.name)
+            return
+        summary.say(f"{agent.name}: access set to {', '.join(sorted(users))}")
+
+    @staticmethod
+    def _access_refusal(found: Mapping[str, Any]) -> str | None:
+        """Why the policy would not decide who uses the registration, if it would not.
+
+        Absent fields pass: the API has not always returned them, and the
+        policy write is what then decides.
+        """
+        if found.get("state") == "PRIVATE":
+            return (
+                "the registration is PRIVATE, and only its creator can use it; "
+                "share it in the console first"
+            )
+        scope = sharing_scope(found)
+        if scope is not None and scope != RESTRICTED:
+            return (
+                f"the registration is shared with scope {scope}, and its policy "
+                "restricts only a RESTRICTED one; switch its sharing to chosen "
+                "users in the console"
+            )
+        return None
+
+    def read_access(self, names: list[str] | None = None) -> list[str]:
+        """Each registered agent's policy, written as an access block.
+
+        Reads only. Meant for before an agent first declares access: the
+        console may hold users nobody wrote down, and the first register
+        after the declaration replaces them. One agent that cannot be read
+        is said in a comment and does not stop the rest.
+        """
+        lines: list[str] = []
+        for agent in self._project.agents:
+            if names and agent.name not in names:
+                continue
+            if lines:
+                lines.append("")
+            written = agent.engine
+            if written is None:
+                lines.append(f"# {agent.name}: not listed in any engine")
+                continue
+            try:
+                engine = self._project.engine_id(written)
+                registered = self._registrations(engine, self._reasoning_engine(agent))
+                if len(registered) != 1:
+                    lines.append(
+                        f"# {agent.name}: {len(registered)} registrations point "
+                        "at the reasoning engine; nothing to read"
+                    )
+                    continue
+                found = registered[0]
+                policy = self._gcp.get(
+                    f"{DISCOVERY}/{found['name']}:getIamPolicy",
+                    params={"options.requestedPolicyVersion": POLICY_VERSION},
+                )
+            except GeteError as error:
+                lines.append(f"# {agent.name}: cannot read: {error}")
+                continue
+            lines.extend(access_lines(agent, found, policy or {}))
+        return lines
 
     def _reset_authorizations(
         self,
@@ -731,3 +938,71 @@ def register_project(
     binds them; every user of that agent approves the connection again.
     """
     return Registrar(project, gcp, notice).run(names, reset)
+
+
+def _access_hint(error: GcpError) -> str:
+    if error.status == 403:
+        return (
+            "; the caller needs discoveryengine.agents.getIamPolicy, "
+            "setIamPolicy and manage, which roles/discoveryengine.agentspaceAdmin "
+            "holds"
+        )
+    if error.status == 409 or "etag" in error.message.lower():
+        return "; the policy changed while it was read, so run again"
+    return ""
+
+
+def access_lines(
+    agent: Agent, registration: Mapping[str, Any], policy: Mapping[str, Any]
+) -> list[str]:
+    """One agent's policy as an access block to paste into agent.yaml.
+
+    Bindings the declaration does not manage are shown as comments, and so is
+    how the block compares with what agent.yaml declares now.
+    """
+    facts = [f"registration {str(registration['name']).rsplit('/', 1)[-1]}"]
+    scope = sharing_scope(registration)
+    if scope:
+        facts.append(f"sharing {scope}")
+    if registration.get("state"):
+        facts.append(f"state {registration['state']}")
+    lines = [f"# {agent.name}: {', '.join(facts)}"]
+    users: set[str] = set()
+    for binding in policy.get("bindings") or []:
+        members = [str(member) for member in binding.get("members") or []]
+        if _plain_user_binding(binding):
+            users.update(members)
+            continue
+        condition = " (conditional)" if binding.get("condition") else ""
+        lines.append(
+            f"#   left as is: {binding.get('role')}{condition}: {', '.join(members)}"
+        )
+    declared = agent.access_users
+    if declared is None:
+        lines.append("#   agent.yaml declares no access")
+    elif set(declared) == users:
+        lines.append("#   agent.yaml declares these users")
+    else:
+        lines.append("#   agent.yaml declares other users; register replaces these")
+    if users:
+        lines.append("access:")
+        lines.append("  users:")
+        lines.extend(f"    - {user}" for user in sorted(users))
+    else:
+        lines.append("#   no agentUser binding")
+    return lines
+
+
+def read_project_access(
+    project: Project, gcp: GcpApi, names: list[str] | None = None
+) -> list[str]:
+    """What gete access prints. Reads only."""
+    if names:
+        declared = {agent.name for agent in project.agents}
+        unknown = sorted(set(names) - declared)
+        if unknown:
+            raise DeclarationError(
+                f"no agent named {', '.join(unknown)}; "
+                f"declared: {', '.join(sorted(declared))}"
+            )
+    return Registrar(project, gcp, Path(NOTICE_FILE)).read_access(names)

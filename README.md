@@ -77,11 +77,13 @@ covers pointing it at a mirror.
 | `gete connections [id]` | Catalog plus your own; with an id, what a person must prepare | no |
 | `gete archive <dir> [--out file]` | The tar.gz Agent Engine receives; `--external` for Terraform | no |
 | `gete terraform [--out dir] [--check]` | Generate module calls; `--check` fails when stale | no |
+| `gete access [name...]` | Who may use each registered agent, printed as `access:` blocks to paste | reads |
 | `gete register [name...] [--reset-authorization <agent>-<connection>]` | Create/update authorizations, bring registrations in line; the flag resets one authorization and everyone approves it again | writes |
 
 Exit codes: 0 on success, 1 when a check fails. `register` exits 0 when steps
 remain for a person (they are written to `registration-notice.md`) and 1 only
-when an agent could not be processed at all.
+when an agent could not be processed at all, or when declared `access` could
+not be put in place.
 
 ## A project
 
@@ -252,6 +254,52 @@ engine is reported by `validate` rather than stepped over, since a misspelt
 engine would otherwise drop every agent below it from the project, and the
 next apply would destroy them. A `registration` block inside a group is
 accepted while it agrees with the directory, and reported once it does not.
+
+### Who may use an agent
+
+A registered agent is used by whoever its policy names under
+`roles/discoveryengine.agentUser`. An agent can declare them:
+
+```yaml
+access:
+  users:
+    - group:reviewers@example.com
+    - user:someone@example.com
+```
+
+`gete register` then makes that binding name exactly these principals, after
+the registration itself is in line. The owner and any conditional binding
+stay as read, and the etag goes back with the write, so a policy changed in
+the console meanwhile is refused rather than overwritten. Principals are
+written as the policy writes them, prefix and all.
+
+Without `access`, the policy is neither read nor written: users granted in
+the console stay, and adopting a new gete version takes nobody's access away.
+Declaring it does replace them, so read what is there first:
+
+```sh
+gete access partner-review     # reads only; prints a block to paste
+```
+
+```yaml
+# partner-review: registration 1234567890, sharing RESTRICTED
+#   left as is: roles/discoveryengine.agentOwner: user:owner@example.com
+#   agent.yaml declares no access
+access:
+  users:
+    - group:reviewers@example.com
+```
+
+The policy restricts only a registration shared with chosen users (sharing
+scope `RESTRICTED`). One shared with everyone, or still private to its
+creator, fails the agent with a line saying so instead of a write that would
+restrict nothing; so does an owner listed among the users, which Gemini
+Enterprise refuses. A denied read or write fails the agent too, and the run
+exits 1: declared users that are not the ones in effect should not pass CD.
+The caller needs `discoveryengine.agents.getIamPolicy`, `setIamPolicy` and
+`manage`, which `roles/discoveryengine.agentspaceAdmin` holds. Until an agent
+is registered, or while its registration waits on a person, its access waits
+too, and the run says so.
 
 ### Tools from an OpenAPI description
 
