@@ -296,10 +296,11 @@ A principal the policy holds but `access.users` cannot name, such as a
 deleted user or `allUsers`, is printed as a `not declarable` comment instead
 of in the block. `gete access` exits 1 when an agent could not be read.
 
-The policy restricts only a registration shared with chosen users (sharing
-scope `RESTRICTED`). A registration shared with everyone, or still private to
-its creator, fails the agent with a line saying so instead of a write that
-would restrict nothing. So does an owner listed among the users, which Gemini
+The policy restricts only a registration shared with chosen users: sharing
+scope `RESTRICTED`, or `SCOPE_UNSPECIFIED`, which behaves the same and is what
+a registration that reports no scope has. A registration shared with
+everyone, or still private to its creator, fails the agent with a line saying
+so instead of a write that would restrict nothing. So does an owner listed among the users, which Gemini
 Enterprise refuses, and so does a denied read or write. Any of these makes the
 run exit 1: CD should not pass while the users in effect differ from the
 declared ones. For the same reason, an agent.yaml that fails its schema fails
@@ -309,8 +310,13 @@ two registrations point at the agent.
 The caller needs `discoveryengine.agents.getIamPolicy`, `setIamPolicy` and
 `manage`, which `roles/discoveryengine.admin` holds, the role `gete register`
 already needs. Access is set even while the registration's authorizations
-wait on a person, since the policy does not depend on them. Until an agent is registered at all, nobody
-can use it; its access waits, and the run says so.
+wait on a person, since the policy does not depend on them. Until an agent is
+registered at all, nobody can use it; its access waits, and the run says so.
+A conditional agentUser binding is left as is, and the run names who it still
+lets in.
+
+`access` is a setting of the registration, not of the deployment: it stays
+out of the archive, so changing the users does not redeploy the agent.
 
 ### Tools from an OpenAPI description
 

@@ -172,7 +172,9 @@ AGENT_OWNER = "roles/discoveryengine.agentOwner"
 # Conditions arrived with policy version 3; asking for less would hand back a
 # policy that a write then strips them from.
 POLICY_VERSION = 3
-RESTRICTED = "RESTRICTED"
+PRIVATE = "PRIVATE"
+# The sharing scopes under which the policy decides who uses a registration.
+RESTRICTING = {None, "RESTRICTED", "SCOPE_UNSPECIFIED"}
 
 
 def _plain_user_binding(binding: Mapping[str, Any]) -> bool:
@@ -326,6 +328,11 @@ class Registrar:
                     f"{agent.name}: no registration.gemini_enterprise.engine; skipped"
                 )
                 summary.skipped.append(agent.name)
+                if agent.access_users is not None:
+                    summary.say(
+                        f"{agent.name}: access not set; it is set once the agent "
+                        "names an engine and is registered"
+                    )
                 continue
             held = [
                 identifier for identifier in reset if owners[identifier] == agent.name
@@ -617,6 +624,7 @@ class Registrar:
             updated = policy_with_users(policy, users)
             if updated is None:
                 summary.say(f"{agent.name}: access is current")
+                self._conditional_users(agent, policy, summary)
                 return
             if not policy.get("etag"):
                 summary.say(
@@ -635,21 +643,44 @@ class Registrar:
             summary.failed.append(agent.name)
             return
         summary.say(f"{agent.name}: access set to {', '.join(sorted(users))}")
+        self._conditional_users(agent, policy, summary)
+
+    @staticmethod
+    def _conditional_users(
+        agent: Agent, policy: Mapping[str, Any], summary: Summary
+    ) -> None:
+        """Say who a conditional agentUser binding still lets in, so the users
+        set above are not read as everyone who may use the agent."""
+        members = sorted(
+            str(member)
+            for binding in policy.get("bindings") or []
+            if binding.get("role") == AGENT_USER and binding.get("condition")
+            for member in binding.get("members") or []
+        )
+        if members:
+            summary.say(
+                f"{agent.name}: a conditional agentUser binding also remains: "
+                + ", ".join(members)
+            )
 
     @staticmethod
     def _access_refusal(found: Mapping[str, Any]) -> str | None:
-        """Why the policy would not decide who uses the registration, if it would not.
-
-        Absent fields pass: the API has not always returned them, and the
-        policy write is what then decides.
-        """
-        if found.get("state") == "PRIVATE":
+        """Why the policy would not decide who uses the registration, if so."""
+        if found.get("state") == PRIVATE:
             return (
                 "the registration is PRIVATE, and only its creator can use it; "
                 "share it in the console first"
             )
         scope = sharing_scope(found)
-        if scope is not None and scope != RESTRICTED:
+        # An absent scope passes rather than fails: the API leaves out a
+        # field at its default, and SCOPE_UNSPECIFIED, the default, behaves
+        # as RESTRICTED.
+        if scope == PRIVATE:
+            return (
+                "the registration's sharing is PRIVATE, and only its creator can "
+                "use it; share it with chosen users in the console first"
+            )
+        if scope not in RESTRICTING:
             return (
                 f"the registration is shared with scope {scope}, and its policy "
                 "restricts only a RESTRICTED one; switch its sharing to chosen "
@@ -695,7 +726,7 @@ class Registrar:
                     params={"options.requestedPolicyVersion": POLICY_VERSION},
                 )
             except GeteError as error:
-                lines.append(f"# {agent.name}: cannot read: {error}")
+                lines.extend(commented(f"{agent.name}: cannot read: {error}"))
                 reading.unread.append(agent.name)
                 continue
             lines.extend(access_lines(agent, found, policy or {}))
@@ -1030,6 +1061,12 @@ def access_lines(
         lines.append("  users:")
         lines.extend(f"    - {user}" for user in pasted)
     return lines
+
+
+def commented(text: str) -> list[str]:
+    """Text as comment lines, every one of them, so an error spanning lines
+    cannot break the YAML around it."""
+    return [f"# {line}".rstrip() for line in text.splitlines() or [""]]
 
 
 @cache

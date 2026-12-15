@@ -6,6 +6,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
+import yaml
 from conftest import FakeGcp, ProjectBuilder
 
 from gete.connection import Connection, Registry
@@ -1599,6 +1600,7 @@ def test_an_owner_among_the_users_is_refused_before_the_write(
     [
         ({"sharingConfig": {"scope": "ALL_USERS"}}, "scope ALL_USERS"),
         ({"state": "PRIVATE"}, "PRIVATE"),
+        ({"sharingConfig": {"scope": "PRIVATE"}}, "sharing is PRIVATE"),
     ],
 )
 def test_a_registration_its_policy_cannot_restrict_fails_the_agent(
@@ -1618,18 +1620,21 @@ def test_a_registration_its_policy_cannot_restrict_fails_the_agent(
     assert any(said in line for line in summary.messages)
 
 
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"sharingConfig": {"scope": "RESTRICTED"}, "state": "ENABLED"},
+        {"sharingConfig": {"scope": "SCOPE_UNSPECIFIED"}},
+        {"sharingConfig": {}},
+        {},
+    ],
+)
 def test_a_restricted_registration_is_written(
-    project: ProjectBuilder, gcp: FakeGcp, tmp_path: Path
+    project: ProjectBuilder, gcp: FakeGcp, tmp_path: Path, fields: dict[str, Any]
 ) -> None:
-    gcp.route(
-        "GET",
-        AGENTS_URL,
-        {
-            "agents": [
-                registered_agent(sharingConfig={"scope": "RESTRICTED"}, state="ENABLED")
-            ]
-        },
-    )
+    """SCOPE_UNSPECIFIED behaves as RESTRICTED, and the API leaves the scope
+    out when it is that default."""
+    gcp.route("GET", AGENTS_URL, {"agents": [registered_agent(**fields)]})
     gcp.route("GET", f"{POLICY_URL}:getIamPolicy", {"etag": "e", "bindings": [OWNER]})
     gcp.route("POST", f"{POLICY_URL}:setIamPolicy", {})
     summary = register_project(
@@ -1826,3 +1831,56 @@ def test_access_dump_goes_on_past_an_agent_it_cannot_read(
     assert any(line.startswith("# finance: cannot read:") for line in reading.lines)
     assert "# notes: not listed in any engine" in reading.lines
     assert reading.unread == ["finance"]
+
+
+@pytest.mark.parametrize("written", [True, False])
+def test_a_conditional_user_binding_that_remains_is_named(
+    project: ProjectBuilder, gcp: FakeGcp, tmp_path: Path, written: bool
+) -> None:
+    """Otherwise the run reads as if the declared users were everyone."""
+    conditional = {
+        **user_binding("user:temp@example.com"),
+        "condition": {"expression": "true"},
+    }
+    plain = [user_binding("group:team@example.com")] if not written else []
+    gcp.route("GET", AGENTS_URL, {"agents": [registered_agent()]})
+    gcp.route(
+        "GET",
+        f"{POLICY_URL}:getIamPolicy",
+        {"etag": "e", "bindings": [OWNER, *plain, conditional]},
+    )
+    gcp.route("POST", f"{POLICY_URL}:setIamPolicy", {})
+    summary = register_project(
+        project_with(project, FINANCE_FOR_TEAM), gcp, tmp_path / "n.md"
+    )
+    assert len(policy_writes(gcp)) == (1 if written else 0)
+    assert summary.messages[-1] == (
+        "finance: a conditional agentUser binding also remains: user:temp@example.com"
+    )
+
+
+def test_access_without_an_engine_says_it_is_not_set(
+    project: ProjectBuilder, gcp: FakeGcp, tmp_path: Path
+) -> None:
+    """Never registered, the agent is used by nobody, so the run still passes."""
+    agent = {**FINANCE_FOR_TEAM, "registration": {}}
+    summary = register_project(project_with(project, agent), gcp, tmp_path / "n.md")
+    assert summary.skipped == ["finance"]
+    assert summary.failed == []
+    assert any(line.startswith("finance: access not set") for line in summary.messages)
+
+
+def test_access_dump_comments_out_every_line_of_an_error(
+    project: ProjectBuilder, gcp: FakeGcp
+) -> None:
+    """A second line left bare would break the YAML the block is pasted into."""
+    gcp.route("GET", AGENTS_URL, {"agents": [registered_agent()]})
+    gcp.route(
+        "GET",
+        f"{POLICY_URL}:getIamPolicy",
+        lambda body: GcpError(403, "permission denied\n  reason: IAM_PERMISSION"),
+    )
+    reading = read_project_access(project_with(project, FINANCE), gcp)
+    assert len(reading.lines) > 1
+    assert all(line.startswith("#") for line in reading.lines)
+    assert yaml.safe_load("\n".join(reading.lines)) is None
