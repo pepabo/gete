@@ -1655,6 +1655,23 @@ def test_an_unregistered_agent_says_its_access_waits(
     assert any("finance: access not set" in line for line in summary.messages)
 
 
+def test_the_new_registration_notice_says_when_declared_access_applies(
+    project: ProjectBuilder, gcp: FakeGcp, tmp_path: Path
+) -> None:
+    """Whoever registers the agent may read only the notice, not the run."""
+    notice = tmp_path / "n.md"
+    register_project(project_with(project, FINANCE_FOR_TEAM), gcp, notice)
+    assert "`access.users`" in notice.read_text()
+
+
+def test_the_new_registration_notice_is_silent_on_access_not_declared(
+    project: ProjectBuilder, gcp: FakeGcp, tmp_path: Path
+) -> None:
+    notice = tmp_path / "n.md"
+    register_project(project_with(project, FINANCE), gcp, notice)
+    assert "`access.users`" not in notice.read_text()
+
+
 def test_access_dump_prints_a_block_to_paste_and_reads_only(
     project: ProjectBuilder, gcp: FakeGcp
 ) -> None:

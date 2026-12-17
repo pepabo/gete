@@ -887,6 +887,13 @@ class Registrar:
                 "This release added the agent. Nobody can call it until it is "
                 "registered."
             )
+            if agent.access_users is not None:
+                lead += (
+                    " Its agent.yaml declares who may use it (`access.users`); "
+                    "they are given access on the next release (or the next run "
+                    "of `gete register`), not by registering it. Users added in "
+                    "the console meanwhile are replaced by the declared ones."
+                )
         template = self._template()
         text = _fill(
             template,

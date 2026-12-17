@@ -195,3 +195,31 @@ def test_access_fails_on_an_agent_yaml_that_did_not_load(
     assert result.exit_code == 1
     assert "# notes: not listed in any engine" in result.stdout
     assert "agents/finance/agent.yaml: access.users.0" in result.stderr
+
+
+@pytest.mark.usefixtures("below_project")
+def test_register_by_name_says_but_does_not_fail_on_another_agent_yaml(
+    project: ProjectBuilder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Registering one agent by hand should not fail on another agent's
+    mistake; a run over every agent still does."""
+    monkeypatch.setattr("gete.gcp.GcpClient", lambda quota_project: FakeGcp())
+    project.write_agent("finance", UNPREFIXED)
+    project.write_agent("notes")
+    result = CliRunner().invoke(main, ["register", "notes"])
+    assert result.exit_code == 0, result.output
+    assert "agents/finance/agent.yaml: access.users.0" in result.stdout
+    assert "1 problem(s) left agents out" in result.stderr
+
+
+@pytest.mark.usefixtures("below_project")
+def test_access_by_name_says_but_does_not_fail_on_another_agent_yaml(
+    project: ProjectBuilder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("gete.gcp.GcpClient", lambda quota_project: FakeGcp())
+    project.write_agent("finance", UNPREFIXED)
+    project.write_agent("notes")
+    result = CliRunner().invoke(main, ["access", "notes"])
+    assert result.exit_code == 0, result.output
+    assert "# notes: not listed in any engine" in result.stdout
+    assert "agents/finance/agent.yaml: access.users.0" in result.stderr

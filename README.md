@@ -83,7 +83,9 @@ covers pointing it at a mirror.
 Exit codes: 0 on success, 1 when a check fails. `register` exits 0 when steps
 remain for a person (they are written to `registration-notice.md`) and 1 only
 when an agent could not be processed at all, when declared `access` could
-not be put in place, or when an `agent.yaml` did not load.
+not be put in place, or when an `agent.yaml` did not load. With names given,
+an `agent.yaml` that did not load is printed but does not change the exit
+code: a named agent that did not load is already refused as unknown.
 
 ## A project
 
@@ -304,8 +306,12 @@ so instead of a write that would restrict nothing. So does an owner listed among
 Enterprise refuses, and so does a denied read or write. Any of these makes the
 run exit 1: CD should not pass while the users in effect differ from the
 declared ones. For the same reason, an agent.yaml that fails its schema fails
-the run rather than being left out quietly, and access is not written while
-two registrations point at the agent.
+a run over every agent rather than being left out quietly, and access is not
+written while two registrations point at the agent.
+
+A new registration's notice says that the declared users are given access on
+the next release, not by registering the agent: whoever registers it may read
+only the notice.
 
 The caller needs `discoveryengine.agents.getIamPolicy`, `setIamPolicy` and
 `manage`, which `roles/discoveryengine.admin` holds, the role `gete register`

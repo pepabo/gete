@@ -158,8 +158,8 @@ def register(names: tuple[str, ...], notice: Path, reset: tuple[str, ...]) -> No
 
     Exits 0 when steps are left for a person (they are written to the notice
     file) and 1 only when an agent could not be processed at all, when
-    declared access could not be put in place, or when an agent.yaml did not
-    load.
+    declared access could not be put in place, or, without names, when an
+    agent.yaml did not load.
     """
     from gete.gcp import GcpClient
 
@@ -188,7 +188,9 @@ def register(names: tuple[str, ...], notice: Path, reset: tuple[str, ...]) -> No
             "their declared access",
             err=True,
         )
-    if summary.problems or summary.failed:
+    # A named agent that did not load is refused as unknown before this, so
+    # with names the problems are other agents', said but not failing the run.
+    if (summary.problems and not names) or summary.failed:
         sys.exit(1)
 
 
@@ -200,7 +202,7 @@ def access(names: tuple[str, ...]) -> None:
     Reads only. Run it before an agent first declares access: register then
     makes the users exactly the declared ones, and users granted in the
     console but missing from agent.yaml lose access. Exits 1 when an agent
-    could not be read or an agent.yaml did not load.
+    could not be read or, without names, an agent.yaml did not load.
     """
     from gete.gcp import GcpClient
     from gete.register import read_project_access
@@ -219,7 +221,7 @@ def access(names: tuple[str, ...]) -> None:
         click.echo(str(problem), err=True)
     if reading.unread:
         click.echo(f"{len(reading.unread)} agent(s) could not be read", err=True)
-    if reading.problems or reading.unread:
+    if (reading.problems and not names) or reading.unread:
         sys.exit(1)
 
 
