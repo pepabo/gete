@@ -813,3 +813,46 @@ def test_connection_token_format_is_one_declared_shape(tokens: dict[str, Any]) -
         validate_document(
             "connection", {**CONNECTION, "tokens": tokens}, source="c.yaml"
         )
+
+
+@pytest.mark.parametrize(
+    "users",
+    [
+        ["group:team@example.com"],
+        [
+            "user:someone@example.com",
+            "serviceAccount:bot@example.iam.gserviceaccount.com",
+        ],
+        ["domain:example.com"],
+        [
+            "principalSet://iam.googleapis.com/locations/global/workforcePools/pool/group/g"
+        ],
+    ],
+)
+def test_access_names_principals_as_the_policy_writes_them(users: list[str]) -> None:
+    validate_document(
+        "agent", {**AGENT, "access": {"users": users}}, source="agent.yaml"
+    )
+
+
+@pytest.mark.parametrize(
+    "access",
+    [
+        {"users": []},
+        {"users": ["team@example.com"]},
+        {"users": ["group:team@example.com", "group:team@example.com"]},
+        {"users": ["group: team@example.com"]},
+        {"users": ["group:Team@example.com"]},
+        {"users": ["user:someone@Example.com"]},
+        {"groups": ["group:team@example.com"]},
+        {},
+    ],
+)
+def test_access_needs_prefixed_unique_principals(access: dict[str, Any]) -> None:
+    """An agent.yaml with any of these does not load, and register fails the run
+    on it. A bare address is not how the policy names a principal; one with
+    capitals never matches the lowercase one the policy returns, so it would be
+    written on every run and slip past the owner check; an empty list leaves an
+    agent nobody may use."""
+    with pytest.raises(DeclarationError, match="access"):
+        validate_document("agent", {**AGENT, "access": access}, source="agent.yaml")

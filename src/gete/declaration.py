@@ -132,6 +132,19 @@ class Agent:
         return path.read_text(encoding="utf-8") if path else self.instruction
 
     @property
+    def access_users(self) -> tuple[str, ...] | None:
+        """Who access.users lets use the agent, or None when access is absent.
+
+        Absent leaves the registration's policy to whoever manages it in the
+        console; the schema refuses an empty list, since a registration
+        nobody may use is better deleted.
+        """
+        access: Mapping[str, Any] | None = self.data.get("access")
+        if access is None:
+            return None
+        return tuple(str(user) for user in access["users"])
+
+    @property
     def registration_engine(self) -> str | None:
         """What registration.gemini_enterprise.engine says, or None when absent.
 
@@ -363,8 +376,12 @@ def resolve(project: Project, agent: Agent) -> dict[str, Any]:
     registry = Registry.from_catalog(
         project.connection_overrides, source=project.display(project.path)
     )
+    # Not carried into the deployment: who may use the agent is a setting of
+    # its registration, which the runtime never reads, and carried along it
+    # would change the archive and redeploy the agent whenever a user is
+    # added or removed.
     return {
-        **agent.data,
+        **{key: value for key, value in agent.data.items() if key != "access"},
         RESOLVED_KEY: {
             "policies": load_policy_documents(project.policy_files),
             "connections": registry.documents(),

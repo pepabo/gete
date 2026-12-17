@@ -579,3 +579,17 @@ def test_an_agent_below_an_engines_directory_is_packed_from_there(
     result = build_archive(directory)
     resolved = yaml.safe_load(members(result)[RESOLVED_FILE])
     assert resolved["name"] == "mail-triage"
+
+
+def test_access_stays_out_of_the_archive(project: ProjectBuilder) -> None:
+    """Who may use the agent belongs to its registration; changing the users
+    must not change the archive and redeploy the agent."""
+    directory = prepare(project)
+    without = build_archive(directory)
+    prepare(project, access={"users": ["group:team@example.com"]})
+    with_access = build_archive(directory)
+    prepare(project, access={"users": ["group:other@example.com"]})
+    changed = build_archive(directory)
+    assert with_access.sha256 == without.sha256 == changed.sha256
+    resolved = yaml.safe_load(members(with_access)[RESOLVED_FILE])
+    assert "access" not in resolved
