@@ -1,5 +1,9 @@
 # Changelog
 
+## [v0.6.2](https://github.com/pepabo/gete/compare/v0.6.1...v0.6.2) - 2026-12-17
+
+- Declare who may use an agent by @kenchan in https://github.com/pepabo/gete/pull/111
+
 ## [v0.6.1](https://github.com/pepabo/gete/compare/v0.6.0...v0.6.1) - 2026-11-11
 
 - Let an openapi block drop parts of a result by @haruotsu in https://github.com/pepabo/gete/pull/104
