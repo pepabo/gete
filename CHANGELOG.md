@@ -1,5 +1,9 @@
 # Changelog
 
+## [v0.6.3](https://github.com/pepabo/gete/compare/v0.6.2...v0.6.3) - 2026-12-17
+
+- Leave other agents' schema problems out of a named run's exit code by @kenchan in https://github.com/pepabo/gete/pull/113
+
 ## [v0.6.2](https://github.com/pepabo/gete/compare/v0.6.1...v0.6.2) - 2026-12-17
 
 - Declare who may use an agent by @kenchan in https://github.com/pepabo/gete/pull/111
